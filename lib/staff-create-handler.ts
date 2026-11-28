@@ -207,7 +207,13 @@ export async function handleStaffCreate(
         auth_user_id: invitation.user.id,
       });
     } catch (error) {
-      inserted = { staff: null, error };
+      // The database may have committed before the connection failed. Do not
+      // delete the Auth user until the staff-row outcome can be established.
+      dependencies.logFailure("staff record creation outcome unknown", error);
+      return errorResponse(
+        500,
+        "Unable to confirm staff record creation. Check the staff list before retrying."
+      );
     }
 
     if (inserted.error || !inserted.staff) {

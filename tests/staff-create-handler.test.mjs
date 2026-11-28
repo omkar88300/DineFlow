@@ -71,7 +71,7 @@ function createFixture(overrides = {}) {
         error: null,
       };
     },
-    async findStaffForUser(userId) {
+    async findStaffForUser:(userId) {
       calls.findStaffForUser += 1;
       calls.adminLookupUserId = userId;
       if (overrides.staffLookupThrows) throw new Error("staff lookup network failure");
@@ -111,10 +111,7 @@ describe("POST /api/staff/create flow", () => {
 
   it("rejects invalid payloads before authentication", async () => {
     const { dependencies, calls } = createFixture();
-    const result = await handleStaffCreate(
-      createRequest({ ...validPayload, role: "owner" }),
-      dependencies
-    );
+    const result = await handleStaffCreate(createRequest({ ...validPayload, role: "owner" }), dependencies);
     assert.equal(result.status, 400);
     assert.equal(calls.createContext, 0);
   });
@@ -265,11 +262,15 @@ describe("POST /api/staff/create flow", () => {
     assert.deepEqual(calls.deleteUser, ["auth-user-new"]);
   });
 
-  it("attempts invited-user cleanup when the staff insert throws", async () => {
+  it("does not delete the invited user when an insert exception leaves commit status unknown", async () => {
     const { dependencies, calls } = createFixture({ insertThrows: true });
     const result = await handleStaffCreate(createRequest(), dependencies);
     assert.equal(result.status, 500);
-    assert.deepEqual(calls.deleteUser, ["auth-user-new"]);
+    assert.deepEqual(result.body, {
+      error: "Unable to confirm staff record creation. Check the staff list before retrying.",
+    });
+    assert.deepEqual(calls.deleteUser, []);
+    assert.equal(calls.logs[0].stage, "staff record creation outcome unknown");
   });
 
   it("reports cleanup errors without changing the original insert failure response", async () => {
