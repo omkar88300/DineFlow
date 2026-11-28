@@ -71,7 +71,7 @@ function createFixture(overrides = {}) {
         error: null,
       };
     },
-    async findStaffForUser:(userId) {
+    async findStaffForUser(userId) {
       calls.findStaffForUser += 1;
       calls.adminLookupUserId = userId;
       if (overrides.staffLookupThrows) throw new Error("staff lookup network failure");
