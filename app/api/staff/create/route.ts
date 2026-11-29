@@ -2,206 +2,142 @@ import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createServerClient } from "@supabase/ssr";
 import { createClient } from "@supabase/supabase-js";
+import { escapePostgrestIlikePattern } from "@/lib/postgrest-patterns";
+import {
+  getStaffCreationAdminEnvironment,
+  getSupabasePublicEnvironment,
+} from "@/lib/env";
+import { handleStaffCreate } from "@/lib/staff-create-handler";
+
+function logSupabaseFailure(stage: string, error: unknown) {
+  const details: { code?: string; status?: number } = {};
+
+  if (typeof error === "object" && error !== null) {
+    if ("code" in error && typeof error.code === "string") {
+      details.code = error.code;
+    }
+
+    if ("status" in error && typeof error.status === "number") {
+      details.status = error.status;
+    }
+  }
+
+  // Avoid logging raw provider messages, request headers, or session tokens.
+  console.error("[staff-create] " + stage + " failed", details);
+}
 
 export async function POST(request: Request) {
-  try {
-    const body = await request.json();
-
-    const name = body.name?.trim();
-    const email = body.email?.trim().toLowerCase();
-    const role = body.role;
-
-    if (!name || !email || !role) {
-      return NextResponse.json(
+  const result = await handleStaffCreate(request, {
+    createContext: async () => {
+      const publicEnvironment = getSupabasePublicEnvironment(process.env);
+      const cookieStore = await cookies();
+      const supabase = createServerClient(
+        publicEnvironment.url,
+        publicEnvironment.publishableKey,
         {
-          error: "Name, email and role are required.",
-        },
-        { status: 400 }
-      );
-    }
-
-    if (
-      !["admin", "waiter", "kitchen", "billing"].includes(role)
-    ) {
-      return NextResponse.json(
-        {
-          error: "Invalid staff role.",
-        },
-        { status: 400 }
-      );
-    }
-
-    /*
-     * Check the currently logged-in user.
-     */
-    const cookieStore = await cookies();
-
-    const supabase = createServerClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
-      {
-        cookies: {
-          getAll() {
-            return cookieStore.getAll();
-          },
-          setAll(cookiesToSet) {
-            try {
-              cookiesToSet.forEach(
-                ({ name, value, options }) => {
+          cookies: {
+            getAll() {
+              return cookieStore.getAll();
+            },
+            setAll(cookiesToSet) {
+              try {
+                cookiesToSet.forEach(({ name, value, options }) => {
                   cookieStore.set(name, value, options);
-                }
-              );
-            } catch {
-              // Cookie refresh is not required here.
-            }
+                });
+              } catch {
+                // Cookie refresh is not required here.
+              }
+            },
           },
-        },
-      }
-    );
-
-    const {
-      data: { user },
-      error: userError,
-    } = await supabase.auth.getUser();
-
-    if (userError || !user) {
-      return NextResponse.json(
-        {
-          error: "You must be logged in.",
-        },
-        { status: 401 }
-      );
-    }
-
-    /*
-     * Verify that the logged-in user is an active admin.
-     */
-    const { data: adminStaff, error: adminError } =
-      await supabase
-        .from("staff")
-        .select("id, hotel_id, role, is_active")
-        .eq("auth_user_id", user.id)
-        .single();
-
-    if (
-      adminError ||
-      !adminStaff ||
-      adminStaff.role !== "admin" ||
-      !adminStaff.is_active
-    ) {
-      return NextResponse.json(
-        {
-          error: "Only active admins can create staff accounts.",
-        },
-        { status: 403 }
-      );
-    }
-
-    /*
-     * Server-only Supabase client.
-     *
-     * This key MUST NEVER be exposed to the browser.
-     */
-    const adminSupabase = createClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL!,
-      process.env.SUPABASE_SERVICE_ROLE_KEY!
-    );
-
-    /*
-     * Check whether this email already exists
-     * in this restaurant's staff table.
-     */
-    const { data: existingStaff } = await adminSupabase
-      .from("staff")
-      .select("id")
-      .eq("hotel_id", adminStaff.hotel_id)
-      .ilike("email", email)
-      .maybeSingle();
-
-    if (existingStaff) {
-      return NextResponse.json(
-        {
-          error: "A staff member with this email already exists.",
-        },
-        { status: 409 }
-      );
-    }
-
-    /*
-     * Create Supabase Auth account and send invitation email.
-     */
-    const {
-        data: invitedUser,
-        error: inviteError,
-        } =
-        await adminSupabase.auth.admin.inviteUserByEmail(
-            email,
-            {
-            redirectTo: `${process.env.NEXT_PUBLIC_SITE_URL}/auth/callback`,
-            }
-        );
-
-    if (inviteError || !invitedUser.user) {
-      return NextResponse.json(
-        {
-          error:
-            inviteError?.message ||
-            "Failed to create staff account.",
-        },
-        { status: 500 }
-      );
-    }
-
-    /*
-     * Create the staff record.
-     */
-    const { data: staffMember, error: staffError } =
-      await adminSupabase
-        .from("staff")
-        .insert({
-          hotel_id: adminStaff.hotel_id,
-          name,
-          email,
-          role,
-          is_active: true,
-          auth_user_id: invitedUser.user.id,
-        })
-        .select("id")
-        .single();
-
-    /*
-     * If staff creation fails, remove the Auth account
-     * so we don't leave an orphaned user.
-     */
-    if (staffError || !staffMember) {
-      await adminSupabase.auth.admin.deleteUser(
-        invitedUser.user.id
+        }
       );
 
-      return NextResponse.json(
-        {
-          error:
-            staffError?.message ||
-            "Failed to create staff record.",
+      return {
+        authenticate: async () => {
+          const {
+            data: { user },
+            error,
+          } = await supabase.auth.getUser();
+          return { user: user ? { id: user.id } : null, error };
         },
-        { status: 500 }
-      );
-    }
+        findStaffForUser: async (userId: string) => {
+          const { data, error } = await supabase
+            .from("staff")
+            .select("id, hotel_id, role, is_active")
+            .eq("auth_user_id", userId)
+            .maybeSingle();
 
-    return NextResponse.json({
-      success: true,
-      staff_id: staffMember.id,
-      message:
-        "Staff account created and invitation sent.",
-    });
-  } catch (error) {
-    console.error("Create staff error:", error);
+          return {
+            staff: data
+              ? {
+                  hotel_id: data.hotel_id,
+                  role: data.role,
+                  is_active: data.is_active,
+                }
+              : null,
+            error,
+          };
+        },
+        createAdminOperations: () => {
+          const adminEnvironment = getStaffCreationAdminEnvironment(process.env);
+          const adminSupabase = createClient(
+            publicEnvironment.url,
+            adminEnvironment.serviceRoleKey
+          );
 
-    return NextResponse.json(
-      {
-        error: "Unexpected server error.",
-      },
-      { status: 500 }
-    );
-  }
+          return {
+            siteUrl: adminEnvironment.siteUrl,
+            findExistingStaff: async (hotelId: string, email: string) => {
+              const { data, error } = await adminSupabase
+                .from("staff")
+                .select("id")
+                .eq("hotel_id", hotelId)
+                .ilike("email", escapePostgrestIlikePattern(email))
+                .maybeSingle();
+
+              return { exists: Boolean(data), error };
+            },
+            inviteUser: async (email: string, redirectTo: string) => {
+              const { data, error } = await adminSupabase.auth.admin.inviteUserByEmail(
+                email,
+                { redirectTo }
+              );
+              return {
+                user: data.user ? { id: data.user.id } : null,
+                error,
+              };
+            },
+            insertStaff: async (input: {
+              hotel_id: string;
+              name: string;
+              email: string;
+              role: "admin" | "waiter" | "kitchen" | "billing";
+              is_active: true;
+              auth_user_id: string;
+            }) => {
+              const { data, error } = await adminSupabase
+                .from("staff")
+                .insert(input)
+                .select("id")
+                .single();
+              return {
+                staff: data ? { id: data.id } : null,
+                error,
+              };
+            },
+            deleteUser: async (userId: string) => {
+              const { error } = await adminSupabase.auth.admin.deleteUser(userId);
+              return { error };
+            },
+          };
+        },
+      };
+    },
+    logFailure: logSupabaseFailure,
+  });
+
+  return NextResponse.json(result.body, {
+    status: result.status,
+    headers: result.headers,
+  });
 }
