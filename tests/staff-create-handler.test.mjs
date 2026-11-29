@@ -10,12 +10,32 @@ const validPayload = {
   role: "waiter",
 };
 
-function createRequest(body = validPayload) {
+function createRequest(body = validPayload, headers = {}) {
   const serialized = typeof body === "string" ? body : JSON.stringify(body);
   return new Request("https://dineflow.example/api/staff/create", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...headers },
     body: serialized,
+  });
+}
+
+function createStreamingRequest(chunks) {
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(
+          typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk
+        );
+      }
+      controller.close();
+    },
+  });
+
+  return new Request("https://dineflow.example/api/staff/create", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: stream,
+    duplex: "half",
   });
 }
 
@@ -102,6 +122,63 @@ function createFixture(overrides = {}) {
 }
 
 describe("POST /api/staff/create flow", () => {
+  it("rejects an oversized declared content length before creating Supabase clients", async () => {
+    const { dependencies, calls } = createFixture();
+    const body = JSON.stringify({ ...validPayload, padding: "x".repeat(9000) });
+    const byteLength = new TextEncoder().encode(body).byteLength;
+    const result = await handleStaffCreate(
+      createRequest(body, { "content-length": String(byteLength) }),
+      dependencies
+    );
+
+    assert.ok(byteLength > 8 * 1024);
+    assert.equal(result.status, 413);
+    assert.deepEqual(result.body, {
+      error: "Request body must be 8 KB or smaller.",
+    });
+    assert.equal(calls.createContext, 0);
+  });
+
+  it("rejects an oversized streamed body when content length is absent", async () => {
+    const { dependencies, calls } = createFixture();
+    const result = await handleStaffCreate(
+      createStreamingRequest(["x".repeat(4096), "y".repeat(4097)]),
+      dependencies
+    );
+
+    assert.equal(result.status, 413);
+    assert.equal(calls.createContext, 0);
+  });
+
+  it("accepts a request body exactly at the size limit", async () => {
+    const { dependencies } = createFixture();
+    const emptyBody = JSON.stringify({ ...validPayload, padding: "" });
+    const paddingLength =
+      8 * 1024 - new TextEncoder().encode(emptyBody).byteLength;
+    const body = JSON.stringify({
+      ...validPayload,
+      padding: "x".repeat(paddingLength),
+    });
+
+    assert.equal(new TextEncoder().encode(body).byteLength, 8 * 1024);
+    const result = await handleStaffCreate(createRequest(body), dependencies);
+    assert.equal(result.status, 200);
+  });
+
+  it("rejects invalid UTF-8 before creating Supabase clients", async () => {
+    const { dependencies, calls } = createFixture();
+    const result = await handleStaffCreate(
+      createStreamingRequest([new Uint8Array([0xff, 0xfe])]),
+      dependencies
+    );
+
+    assert.equal(result.status, 400);
+    assert.deepEqual(result.body, {
+      error: "Request body must contain valid UTF-8 JSON.",
+    });
+    assert.equal(calls.createContext, 0);
+  });
+
   it("rejects malformed JSON before creating Supabase clients", async () => {
     const { dependencies, calls } = createFixture();
     const result = await handleStaffCreate(createRequest("{"), dependencies);
