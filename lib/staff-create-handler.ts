@@ -67,10 +67,127 @@ export interface StaffCreationResponse {
   headers?: Record<string, string>;
 }
 
+const MAX_STAFF_CREATE_BODY_BYTES = 8 * 1024;
+
 const SERVICE_UNAVAILABLE_HEADERS = {
   "Cache-Control": "no-store",
   "Retry-After": "30",
 };
+
+type JsonRequestBodyResult =
+  | { ok: true; value: unknown }
+  | { ok: false; status: 400 | 413; error: string };
+
+function requestBodyTooLarge(): JsonRequestBodyResult {
+  return {
+    ok: false,
+    status: 413,
+    error: "Request body must be 8 KB or smaller.",
+  };
+}
+
+async function readStaffCreateRequestBody(
+  request: Request
+): Promise<JsonRequestBodyResult> {
+  const contentLength = request.headers.get("content-length");
+
+  if (contentLength !== null) {
+    if (!/^\d+$/.test(contentLength)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Content-Length header is invalid.",
+      };
+    }
+
+    const declaredLength = Number(contentLength);
+    if (!Number.isSafeInteger(declaredLength)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Content-Length header is invalid.",
+      };
+    }
+
+    if (declaredLength > MAX_STAFF_CREATE_BODY_BYTES) {
+      try {
+        await request.body?.cancel();
+      } catch {
+        // The request is already being rejected.
+      }
+      return requestBodyTooLarge();
+    }
+  }
+
+  if (!request.body) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Request body must be valid JSON.",
+    };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_STAFF_CREATE_BODY_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          // The request is already being rejected.
+        }
+        return requestBodyTooLarge();
+      }
+
+      chunks.push(value);
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      error: "Request body could not be read.",
+    };
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let decodedBody: string;
+  try {
+    decodedBody = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      error: "Request body must contain valid UTF-8 JSON.",
+    };
+  }
+
+  try {
+    return { ok: true, value: JSON.parse(decodedBody) };
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      error: "Request body must be valid JSON.",
+    };
+  }
+}
 
 function serviceUnavailableResponse(): StaffCreationResponse {
   return {
@@ -89,15 +206,12 @@ export async function handleStaffCreate(
   dependencies: StaffCreationDependencies
 ): Promise<StaffCreationResponse> {
   try {
-    let body: unknown;
-
-    try {
-      body = await request.json();
-    } catch {
-      return errorResponse(400, "Request body must be valid JSON.");
+    const parsedBody = await readStaffCreateRequestBody(request);
+    if (!parsedBody.ok) {
+      return errorResponse(parsedBody.status, parsedBody.error);
     }
 
-    const validation = validateStaffPayload(body);
+    const validation = validateStaffPayload(parsedBody.value);
     if (!validation.valid) {
       return errorResponse(400, validation.error);
     }
