@@ -4,19 +4,41 @@ const ROLE_HOME_PATHS = {
   billing: "/billing",
 } as const;
 
+const INVALID_SESSION_ERROR_CODES = new Set([
+  "bad_jwt",
+  "session_expired",
+  "session_not_found",
+  "refresh_token_not_found",
+  "user_not_found",
+]);
+
 export type AuthResolutionState =
   | "authenticated"
   | "unauthenticated"
   | "unavailable";
 
 /**
- * Distinguishes a missing session from an Auth service lookup failure.
+ * Distinguishes a missing/invalid session from an Auth service lookup failure.
+ * Only documented session-related Auth codes are treated as unauthenticated;
+ * unknown errors remain unavailable so configuration and service failures fail closed.
  */
 export function getAuthResolutionState(
   error: unknown,
   user: unknown
 ): AuthResolutionState {
   if (error !== null && error !== undefined) {
+    if (typeof error === "object") {
+      const details = error as { code?: unknown; name?: unknown };
+      const isInvalidSessionCode =
+        typeof details.code === "string" &&
+        INVALID_SESSION_ERROR_CODES.has(details.code);
+      const isMissingSessionError = details.name === "AuthSessionMissingError";
+
+      if (isInvalidSessionCode || isMissingSessionError) {
+        return "unauthenticated";
+      }
+    }
+
     return "unavailable";
   }
 
@@ -67,7 +89,7 @@ export function getStaffRedirectPath(
 
   const homePath = ROLE_HOME_PATHS[role as keyof typeof ROLE_HOME_PATHS];
 
-  if (pathname === homePath || pathname.startsWith(`${homePath}/`)) {
+  if (pathname === homePath || pathname.startsWith(\`\${homePath}/\`)) {
     return null;
   }
 
