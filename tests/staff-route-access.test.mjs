@@ -55,7 +55,7 @@ describe("getStaffRedirectPath", () => {
 });
 
 describe("getAuthResolutionState", () => {
-  it("treats a provider error as unavailable, not as a missing session", () => {
+  it("treats an unknown provider error as unavailable, not as a missing session", () => {
     assert.equal(
       getAuthResolutionState({ code: "AuthRetryableFetchError" }, null),
       "unavailable"
@@ -71,6 +71,48 @@ describe("getAuthResolutionState", () => {
       getAuthResolutionState(null, { id: "user-1" }),
       "authenticated"
     );
+  });
+
+  it("treats documented invalid-session codes as unauthenticated", () => {
+    for (const code of [
+      "bad_jwt",
+      "session_expired",
+      "session_not_found",
+      "refresh_token_not_found",
+      "user_not_found",
+    ]) {
+      assert.equal(
+        getAuthResolutionState({ code, status: 401 }, null),
+        "unauthenticated",
+        \`expected \${code} to require sign-in\`
+      );
+    }
+  });
+
+  it("treats the AuthSessionMissingError client error as unauthenticated", () => {
+    assert.equal(
+      getAuthResolutionState({ name: "AuthSessionMissingError" }, null),
+      "unauthenticated"
+    );
+  });
+
+  it("does not classify an unknown 401 error as a missing session", () => {
+    assert.equal(
+      getAuthResolutionState(
+        { name: "AuthApiError", code: "invalid_api_key", status: 401 },
+        null
+      ),
+      "unavailable"
+    );
+  });
+
+  it("keeps rate-limit and server errors unavailable", () => {
+    for (const error of [
+      { code: "over_request_rate_limit", status: 429 },
+      { code: "unexpected_failure", status: 500 },
+    ]) {
+      assert.equal(getAuthResolutionState(error, null), "unavailable");
+    }
   });
 });
 
